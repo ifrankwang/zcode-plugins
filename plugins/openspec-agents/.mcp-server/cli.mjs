@@ -37071,6 +37071,123 @@ function collectIgnoreBaseline(session, opts = {}) {
   return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([target, entries]) => ({ target, entries }));
 }
 
+// src/core/baseline-commit.ts
+var DEFAULT_NOTE_PREFIX = "版本库提交";
+async function precheckCommit(repoRoot, opts, targets) {
+  if (opts.skipCommit)
+    return "当前会话为只审不修的独立审查会话，跳过版本库提交";
+  const currentBranch = (await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+  if (currentBranch === "HEAD")
+    return "当前处于 detached HEAD，无法确认提交目标分支";
+  const base = opts.baseBranch ?? null;
+  if (base && currentBranch !== base)
+    return `当前检出分支 \`${currentBranch}\` 与基准分支 \`${base}\` 不同`;
+  const stagedOutside = await listStagedPathsOutside(repoRoot, [...targets]);
+  if (stagedOutside.length > 0)
+    return "主仓库暂存区含其它已暂存改动，提交会夹带非本次内容";
+  return null;
+}
+function classifyStatus(raw, target) {
+  const line = raw.trim();
+  if (line === "")
+    return { needsIntentToAdd: false, unknown: null };
+  if (line === ` M ${target}` || line === `M ${target}`)
+    return { needsIntentToAdd: false, unknown: null };
+  if (line === `?? ${target}`)
+    return { needsIntentToAdd: true, unknown: null };
+  return { needsIntentToAdd: false, unknown: line };
+}
+async function rollbackIntentToAdd(repoRoot, files) {
+  if (files.length === 0)
+    return;
+  await runGitChecked(repoRoot, ["reset", "--", ...files]);
+}
+function note(prefix, reason) {
+  return { note: `${prefix}: ${reason}`, committedTargets: [], skipped: true };
+}
+async function commitBaselineTargets(opts) {
+  const prefix = opts.notePrefix ?? DEFAULT_NOTE_PREFIX;
+  const targets = [...opts.targets];
+  if (targets.length === 0)
+    return { note: "", committedTargets: [], skipped: true };
+  const blocked = await precheckCommit(opts.repoRoot, opts, targets);
+  if (blocked)
+    return note(prefix, `未提交（原因：${blocked}）；本次改动只写工作树，未进版本库。`);
+  if (opts.extraGuard) {
+    const extraBlocked = await opts.extraGuard();
+    if (extraBlocked)
+      return note(prefix, `未提交（原因：${extraBlocked}）；本次改动只写工作树，未进版本库。`);
+  }
+  const dirtyBefore = opts.precheck?.filter((c) => c.userDirty) ?? [];
+  if (dirtyBefore.length > 0) {
+    return note(prefix, `${dirtyBefore.map((c) => `\`${c.target}\` 存在用户其它未提交改动`).join("；")}，未纳入提交（只写工作树）`);
+  }
+  const postStatus = [];
+  if (opts.postcheck) {
+    for (const c of opts.postcheck) {
+      postStatus.push({ target: c.target, raw: c.statusRaw ?? (c.untracked ? `?? ${c.target}` : "") });
+    }
+  } else {
+    for (const t of targets) {
+      postStatus.push({ target: t, raw: (await runGit(opts.repoRoot, ["status", "--porcelain", "--", t])).trim() });
+    }
+  }
+  const toAdd = [];
+  for (const s of postStatus) {
+    if (s.raw === "")
+      continue;
+    const lines = s.raw.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+    if (lines.length !== 1)
+      return note(prefix, `\`${s.target}\` 状态为 \`${s.raw}\`，未纳入提交`);
+    const classified = classifyStatus(lines[0], s.target);
+    if (classified.unknown) {
+      return note(prefix, `\`${s.target}\` 存在用户其它未提交改动，未纳入提交（状态 \`${lines[0]}\`）`);
+    }
+    if (classified.needsIntentToAdd || opts.precheck?.some((c) => c.target === s.target && c.untracked)) {
+      toAdd.push(s.target);
+    }
+  }
+  let commitError = null;
+  try {
+    for (const [idx, file2] of toAdd.entries()) {
+      const res2 = await runGitChecked(opts.repoRoot, ["add", "-N", "--", file2]);
+      if (!res2.success) {
+        await rollbackIntentToAdd(opts.repoRoot, toAdd.slice(0, idx));
+        return note(prefix, `\`git add -N\` 失败，文件未提交（${res2.stderr || "未知错误"}）`);
+      }
+    }
+    const res = await runGitChecked(opts.repoRoot, ["commit", "-m", opts.commitMessage, "--only", "--", ...targets]);
+    if (!res.success) {
+      commitError = new Error(res.stderr || "git commit --only 失败");
+    }
+  } catch (error62) {
+    commitError = error62;
+  }
+  if (commitError !== null) {
+    await rollbackIntentToAdd(opts.repoRoot, toAdd);
+    if (opts.failOnCommitError)
+      throw commitError;
+    return note(prefix, `\`git commit --only\` 失败（${commitError instanceof Error ? commitError.message : String(commitError)}）`);
+  }
+  const oid = (await runGit(opts.repoRoot, ["rev-parse", "--verify", "HEAD"])).trim();
+  const committedFiles = (await runGit(opts.repoRoot, ["show", "--name-only", "--format=", "HEAD"])).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const expected = [...targets].sort();
+  if (committedFiles.length !== expected.length || committedFiles.some((f, i) => f !== expected[i])) {
+    return {
+      note: `${prefix}: 提交核验告警（${oid}）：本次提交文件与预期不一致，实际为 ${committedFiles.join(", ") || "（空）"}`,
+      committedTargets: committedFiles,
+      skipped: false
+    };
+  }
+  const list = committedFiles.map((f) => `\`${f}\``).join("、");
+  const message = opts.displayMessage ? `，消息 \`${opts.displayMessage}\`` : "";
+  return {
+    note: `${prefix}: 已提交，仅含 ${list}（${opts.showOid === false ? `commit \`${oid}\`${message}` : oid}）`,
+    committedTargets: committedFiles,
+    skipped: false
+  };
+}
+
 // src/core/gitignore.ts
 var GENERATED_DIR_ENTRIES = [".worktree/", "openspec/states/"];
 var COMMIT_MESSAGE = "chore(ignore): add project ignore baseline";
@@ -37183,20 +37300,6 @@ async function readTarget(repoRoot, target) {
     return null;
   }
 }
-async function precheckCommit(repoRoot, opts, targets) {
-  if (opts.skipCommit)
-    return "当前会话为只审不修的独立审查会话，跳过版本库提交";
-  const branch = await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  if (!branch || branch === "HEAD")
-    return "当前处于 detached HEAD，无法确认提交目标分支";
-  const base = opts.baseBranch ?? null;
-  if (base && branch !== base)
-    return `当前检出分支 \`${branch}\` 与基准分支 \`${base}\` 不同`;
-  const stagedOutside = await listStagedPathsOutside(repoRoot, [...targets]);
-  if (stagedOutside.length > 0)
-    return "主仓库暂存区含其它已暂存改动，提交会夹带非本次内容";
-  return null;
-}
 function renderBaselineLines(plans, hasPrettierBaseline, baselineMissing) {
   const lines = [];
   if (baselineMissing) {
@@ -37230,15 +37333,6 @@ function renderBaselineLines(plans, hasPrettierBaseline, baselineMissing) {
   }
   return lines;
 }
-function renderCommitLine(commitTargets, reasons) {
-  if (commitTargets.length === 0)
-    return null;
-  const list = commitTargets.map((t) => `\`${t}\``).join("、");
-  if (reasons.length > 0) {
-    return `- **版本库提交**: 未提交（原因：${reasons.join("；")}）；本次改动只写工作树，未进版本库。`;
-  }
-  return null;
-}
 async function ensureIgnoreBaseline(repoRoot, opts = {}) {
   const baselineRoot = opts.baselineRoot === undefined ? resolveIgnoreBaselineRoot() : opts.baselineRoot;
   const baseline = collectIgnoreBaseline(opts.session ?? null, { baselineRoot });
@@ -37250,10 +37344,6 @@ async function ensureIgnoreBaseline(repoRoot, opts = {}) {
     const statusRaw = await runGit(repoRoot, ["status", "--porcelain", "--", target]);
     plans.push(planTarget(target, baselineByTarget.get(target) ?? [], before !== null, before, statusRaw));
   }
-  const globalReason = await precheckCommit(repoRoot, opts, targets);
-  const dirtyReasons = plans.filter((p) => p.userDirty).map((p) => `\`${p.target}\` 存在用户其它未提交改动，提交会夹带非本次内容`);
-  const reasons = globalReason ? [globalReason] : [];
-  reasons.push(...dirtyReasons);
   for (const plan of plans) {
     if (plan.missing.length === 0)
       continue;
@@ -37267,78 +37357,38 @@ async function ensureIgnoreBaseline(repoRoot, opts = {}) {
   if (commitTargets.length === 0)
     return lines.join(`
 `);
-  const blocked = renderCommitLine(commitTargets, reasons);
-  if (blocked) {
-    lines.push(blocked);
-    return lines.join(`
-`);
-  }
-  const staged = await runGit(repoRoot, ["diff", "--cached", "--name-only"]);
-  if (staged) {
-    lines.push(renderCommitLine(commitTargets, ["主仓库暂存区含其它已暂存改动，提交会夹带非本次内容"]));
-    return lines.join(`
-`);
-  }
-  const needsIntentToAdd = [];
-  for (const target of commitTargets) {
-    const status = await runGit(repoRoot, ["status", "--porcelain", "--", target]);
-    const statusLines = status.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
-    if (statusLines.length === 0)
+  const postcheck = [];
+  for (const plan of plans) {
+    if (!commitTargets.includes(plan.target))
       continue;
-    if (statusLines.length === 1 && statusLines[0] === `?? ${target}`) {
-      needsIntentToAdd.push(target);
-      continue;
+    const status = await runGit(repoRoot, ["status", "--porcelain", "--", plan.target]);
+    postcheck.push({
+      target: plan.target,
+      statusRaw: status,
+      untracked: plan.untrackedOnly || status === `?? ${plan.target}`,
+      userDirty: plan.userDirty
+    });
+  }
+  const commitResult = await commitBaselineTargets({
+    repoRoot,
+    targets: commitTargets,
+    skipCommit: opts.skipCommit,
+    baseBranch: opts.baseBranch,
+    commitMessage: COMMIT_MESSAGE,
+    displayMessage: COMMIT_MESSAGE,
+    showOid: false,
+    precheck: postcheck,
+    postcheck,
+    failOnCommitError: false,
+    extraGuard: async () => {
+      const staged = await runGit(repoRoot, ["diff", "--cached", "--name-only"]);
+      return staged ? "主仓库暂存区含其它已暂存改动，提交会夹带非本次内容" : null;
     }
-    if (statusLines.length === 1 && (statusLines[0] === ` M ${target}` || statusLines[0] === `M ${target}`))
-      continue;
-    lines.push(renderCommitLine(commitTargets, [
-      `\`${target}\` 在写入后出现预期外状态（${statusLines.join(" / ")}），提交会夹带非本次内容`
-    ]));
-    return lines.join(`
-`);
-  }
-  const added = [];
-  for (const target of needsIntentToAdd) {
-    const res = await runGitChecked(repoRoot, ["add", "-N", "--", target]);
-    if (!res.success) {
-      await rollbackIntentToAdd(repoRoot, added);
-      lines.push(renderCommitLine(commitTargets, [`\`git add -N\` 失败（${res.stderr || "未知错误"}）`]));
-      return lines.join(`
-`);
-    }
-    added.push(target);
-  }
-  const commit = await runGitChecked(repoRoot, [
-    "commit",
-    "-m",
-    COMMIT_MESSAGE,
-    "--only",
-    "--",
-    ...commitTargets
-  ]);
-  if (!commit.success) {
-    await rollbackIntentToAdd(repoRoot, added);
-    lines.push(renderCommitLine(commitTargets, [`\`git commit --only\` 失败（${commit.stderr || "未知错误"}）`]));
-    return lines.join(`
-`);
-  }
-  const oid = await runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
-  const list = commitTargets.map((t) => `\`${t}\``).join("、");
-  lines.push(`- **版本库提交**: 已提交，仅含 ${list}（commit \`${oid}\`，消息 \`${COMMIT_MESSAGE}\`）。`);
-  const shown = (await runGit(repoRoot, ["show", "--name-only", "--format=", "HEAD"])).split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
-  const expected = [...commitTargets].sort();
-  if (shown.join(`
-`) !== expected.join(`
-`)) {
-    lines.push(`- **提交核验**: 提交内容与预期不一致（实际：${shown.join("、") || "无"}；预期：${expected.join("、")}），请人工核对。`);
-  }
+  });
+  if (commitResult.note)
+    lines.push(commitResult.note);
   return lines.join(`
 `);
-}
-async function rollbackIntentToAdd(repoRoot, files) {
-  if (files.length === 0)
-    return;
-  await runGitChecked(repoRoot, ["reset", "--", ...files]);
 }
 
 // src/core/containers.ts
@@ -37684,11 +37734,6 @@ function renderProjectConfigReport(report) {
     }
     return `- **${TARGET_LABEL}**: \`${entry.target}\` 已存在且完整。${conflictNote}`;
   });
-}
-async function ensureProjectConfigsForSession(repoRoot, session, probe, opts = {}) {
-  const outcome = await ensureProjectConfigsForSessionOutcome(repoRoot, session, probe, opts);
-  return "skip" in outcome ? renderProjectConfigSkip(outcome.skip) : renderProjectConfigReport(outcome.report).join(`
-`);
 }
 async function ensureProjectConfigsForSessionWithReport(repoRoot, session, probe, opts = {}) {
   const outcome = await ensureProjectConfigsForSessionOutcome(repoRoot, session, probe, opts);
@@ -43864,13 +43909,49 @@ function withGitignoreGuard(guardNote, body) {
 
 ${guardNote}` : body;
 }
-async function runProjectConfigGuard(ctx, session) {
+async function runProjectConfigGuard(ctx, session, ignoreOpts, configOpts = {}) {
   const probe = await probeContainers(ctx.worktree);
-  return ensureProjectConfigsForSession(ctx.worktree, session, probe);
+  const planned = await ensureProjectConfigsForSessionWithReport(ctx.worktree, session, probe, {
+    ...configOpts,
+    dryRun: true
+  });
+  const precheck = await samplePrecheck(ctx.worktree, planned.writtenTargets);
+  const { note: note2, writtenTargets } = await ensureProjectConfigsForSessionWithReport(ctx.worktree, session, probe, configOpts);
+  if (writtenTargets.length === 0)
+    return note2;
+  const postcheck = await samplePostcheck(ctx.worktree, writtenTargets);
+  const result = await commitBaselineTargets({
+    repoRoot: ctx.worktree,
+    targets: writtenTargets,
+    skipCommit: ignoreOpts.skipCommit,
+    baseBranch: ignoreOpts.baseBranch ?? null,
+    commitMessage: "chore(baseline): sync project config baseline",
+    displayMessage: "chore(baseline): sync project config baseline",
+    showOid: false,
+    precheck,
+    postcheck,
+    failOnCommitError: false
+  });
+  return result.note ? `${note2}
+${result.note}` : note2;
+}
+async function samplePrecheck(repoRoot, targets) {
+  return Promise.all(targets.map(async (target) => {
+    const statusRaw = (await runGit(repoRoot, ["status", "--porcelain", "--", target])).trim();
+    const lines = statusRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const untracked = lines.length === 1 && lines[0] === `?? ${target}`;
+    return { target, statusRaw, untracked, userDirty: lines.length > 0 && !untracked };
+  }));
+}
+async function samplePostcheck(repoRoot, targets) {
+  return Promise.all(targets.map(async (target) => ({
+    target,
+    statusRaw: (await runGit(repoRoot, ["status", "--porcelain", "--", target])).trim()
+  })));
 }
 async function runBaselineGuards(ctx, ignoreOpts, session) {
   const ignoreNote = await runGitignoreGuard(ctx, ignoreOpts);
-  const configNote = await runProjectConfigGuard(ctx, session);
+  const configNote = await runProjectConfigGuard(ctx, session, ignoreOpts);
   return ignoreNote.length > 0 ? `${ignoreNote}
 ${configNote}` : configNote;
 }
@@ -43881,36 +43962,34 @@ async function runWorktreeBaselineGuards(worktreePath, repoRoot, state) {
     session: state.stacks ?? null
   });
   const probe = await probeContainers(worktreePath);
-  let { note: configNote, writtenTargets } = await ensureProjectConfigsForSessionWithReport(worktreePath, state.stacks ?? null, probe, { slug: projectSlug(repoRoot) });
+  const configOpts = { slug: projectSlug(repoRoot) };
+  const planned = await ensureProjectConfigsForSessionWithReport(worktreePath, state.stacks ?? null, probe, {
+    ...configOpts,
+    dryRun: true
+  });
+  const precheck = await samplePrecheck(worktreePath, planned.writtenTargets);
+  let { note: configNote, writtenTargets } = await ensureProjectConfigsForSessionWithReport(worktreePath, state.stacks ?? null, probe, configOpts);
   if (writtenTargets.length > 0) {
-    for (const target of writtenTargets) {
-      const status = await runGit(worktreePath, ["status", "--porcelain", "--", target]);
-      if (status.trim().length === 0)
-        continue;
-      const addN = await runGitChecked(worktreePath, ["add", "-N", "--", target]);
-      if (!addN.success)
-        throw new Error(`worktree 基线文件 git add -N 失败（${target}）：${addN.stderr}`);
+    const dirty = precheck.filter((c) => c.userDirty);
+    if (dirty.length > 0) {
+      throw new Error(`worktree 基线配置存在用户未提交改动，拒绝提交：${dirty.map((c) => c.target).join("、")}`);
     }
-    const commit = await runGitChecked(worktreePath, [
-      "commit",
-      "-m",
-      "chore(baseline): sync project config baseline",
-      "--only",
-      "--",
-      ...writtenTargets
-    ]);
-    if (!commit.success)
-      throw new Error(`worktree 基线配置受控提交失败：${commit.stderr}`);
-    const headBefore = await runGit(worktreePath, ["rev-parse", "--verify", "HEAD"]);
-    const shown = await runGit(worktreePath, ["show", "--name-only", "--format=", "HEAD"]);
-    const committed = shown.split(`
-`).map((l) => l.trim()).filter(Boolean);
-    const missing = writtenTargets.filter((t) => !committed.includes(t));
-    if (missing.length > 0) {
-      throw new Error(`worktree 基线配置提交核验失败：以下目标未出现在 HEAD 提交中（HEAD=${headBefore.trim()}）：${missing.join("、")}`);
-    }
-    configNote += `
-- **版本库提交**: 已提交，仅含 ${writtenTargets.map((t) => `\`${t}\``).join("、")}（消息 \`chore(baseline): sync project config baseline\`）。`;
+    const postcheck = await samplePostcheck(worktreePath, writtenTargets);
+    const result = await commitBaselineTargets({
+      repoRoot: worktreePath,
+      targets: writtenTargets,
+      skipCommit: false,
+      baseBranch: null,
+      commitMessage: "chore(baseline): sync project config baseline",
+      displayMessage: "chore(baseline): sync project config baseline",
+      showOid: false,
+      precheck,
+      postcheck,
+      failOnCommitError: true
+    });
+    if (result.note)
+      configNote += `
+${result.note}`;
   }
   const notes = [ignoreNote, configNote].filter((n) => n.length > 0);
   return notes.join(`
@@ -46205,12 +46284,12 @@ var agentSubmitSchema = {
 var OPX_TOOL_SPECS = [
   {
     name: "opx_orch_init",
-    description: "按会话声明的形态补齐技术栈忽略基线（`.gitignore` / `.prettierignore`），编排产物强制覆盖；无法安全提交时只写工作树并说明。同时按本地容器探测结果补齐项目级扫描平台配置：缺失时按模板创建、已存在时只补缺失键，只写工作树不提交，探测不到则跳过。初始化编排会话。project_stacks 与 project_frameworks 必传（change 入口与 review_scope 独立审查入口均需要）：声明项目形态栈与框架栈，每个值须命中当前 skill 索引中 skill frontmatter 声明的 stacks / frameworks 标签（动态校验，无硬编码值域），作为 skill 加载清单过滤与 step 必做清单分组的过滤基准，与 change_id 同生命周期持久化（recovery 恢复时同样必传）。传入变更 ID 和任务组 ID，工具自动解析 tasks.md 提取全部任务组并解析目标组子任务，同时自动从 clarify.md 解析当前任务组执行边界写入状态，缺失时按整个 worktree 处理。可通过 recovery 参数恢复到指定阶段。无 recovery 重复初始化当前任务组时保留其阶段和进度；切换到其它任务组时初始化该组。可选 mode 参数（full/simple，缺省 simple）选择流程模式：full=完整流程（implement→三重审查+收尾验证，analyze 仅作 implement 上报 blocker 后的裁决回退落点）；simple=精简流程（implement→quality_review→done，不走 blocker 状态机）。首次新建状态时固化；已开始的变更仅切组（其他任务组均已完成或从未激活）或 recovery.phase=task_analysis 重制当前组（其他任务组同样须已完成或从未激活）时可更新，其余场景传不同 mode 报错。",
+    description: "按会话声明的形态补齐技术栈忽略基线（`.gitignore` / `.prettierignore`），编排产物强制覆盖；无法安全提交时只写工作树并说明。同时按本地容器探测结果补齐项目级扫描平台配置：缺失时按模板创建、已存在时只补缺失键，主仓库侧安全时单独提交（独立 chore(baseline)，不与忽略基线合并），独立审查 fix=none 或跨分支等不安全场景只写工作树并说明，探测不到则跳过。初始化编排会话。project_stacks 与 project_frameworks 必传（change 入口与 review_scope 独立审查入口均需要）：声明项目形态栈与框架栈，每个值须命中当前 skill 索引中 skill frontmatter 声明的 stacks / frameworks 标签（动态校验，无硬编码值域），作为 skill 加载清单过滤与 step 必做清单分组的过滤基准，与 change_id 同生命周期持久化（recovery 恢复时同样必传）。传入变更 ID 和任务组 ID，工具自动解析 tasks.md 提取全部任务组并解析目标组子任务，同时自动从 clarify.md 解析当前任务组执行边界写入状态，缺失时按整个 worktree 处理。可通过 recovery 参数恢复到指定阶段。无 recovery 重复初始化当前任务组时保留其阶段和进度；切换到其它任务组时初始化该组。可选 mode 参数（full/simple，缺省 simple）选择流程模式：full=完整流程（implement→三重审查+收尾验证，analyze 仅作 implement 上报 blocker 后的裁决回退落点）；simple=精简流程（implement→quality_review→done，不走 blocker 状态机）。首次新建状态时固化；已开始的变更仅切组（其他任务组均已完成或从未激活）或 recovery.phase=task_analysis 重制当前组（其他任务组同样须已完成或从未激活）时可更新，其余场景传不同 mode 报错。",
     schema: orchInitSchema
   },
   {
     name: "opx_orch_set_worktree",
-    description: "按会话声明的形态补齐技术栈忽略基线（`.gitignore` / `.prettierignore`），编排产物强制覆盖；无法安全提交时只写工作树并说明。同时按本地容器探测结果补齐项目级扫描平台配置：缺失时按模板创建、已存在时只补缺失键，只写工作树不提交，探测不到则跳过。确保目标组的 git worktree 就绪。change 会话按 change 模型 create-or-reuse：分支 change/{changeId} 不存在时从基准分支 tip 创建，worktree 常驻于 .worktree/{changeId}/ws，全部任务组串行复用（复用校验：目录缺失自愈重建、openspec 文档脏自动提交、代码文件脏拒绝）。切组复用（worktree 可复用或主仓库已检出 change 分支）时跳过规划文档预检直接复用。只补齐资源，不改变阶段。",
+    description: "按会话声明的形态补齐技术栈忽略基线（`.gitignore` / `.prettierignore`），编排产物强制覆盖；无法安全提交时只写工作树并说明。同时按本地容器探测结果补齐项目级扫描平台配置：缺失时按模板创建、已存在时只补缺失键，主仓库侧安全时单独提交（独立 chore(baseline)，不与忽略基线合并），独立审查 fix=none 或跨分支等不安全场景只写工作树并说明，探测不到则跳过。确保目标组的 git worktree 就绪。change 会话按 change 模型 create-or-reuse：分支 change/{changeId} 不存在时从基准分支 tip 创建，worktree 常驻于 .worktree/{changeId}/ws，全部任务组串行复用（复用校验：目录缺失自愈重建、openspec 文档脏自动提交、代码文件脏拒绝）。切组复用（worktree 可复用或主仓库已检出 change 分支）时跳过规划文档预检直接复用。只补齐资源，不改变阶段。",
     schema: setWorktreeSchema
   },
   {
@@ -46276,7 +46355,7 @@ async function ensureDefaultUnattended(args, ctx) {
     }
   } catch {}
 }
-var PKG_VERSION = "1.11.0";
+var PKG_VERSION = "1.13.0";
 function buildMcpServer(worktree, opts = {}) {
   const mcp = new McpServer({ name: "openspec-agents", version: PKG_VERSION });
   for (const [name, spec] of Object.entries(TOOL_SPECS)) {
