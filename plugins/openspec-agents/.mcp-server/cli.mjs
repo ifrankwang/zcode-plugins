@@ -42499,6 +42499,22 @@ function renderOrchestratorDispatch(state, item, workflow, rec, tg, mainPollutio
       if (agents.length > 1) {
         lines.push("（多子代理相互独立，可在单条消息中并排分派，无需串行等待）");
       }
+      const owners = typeof item.metadata["_dispatch_owners"] === "object" && item.metadata["_dispatch_owners"] !== null ? item.metadata["_dispatch_owners"] : {};
+      for (const a of agents) {
+        const owner = owners[a];
+        let handleText = "";
+        if (owner && typeof owner === "object" && !Array.isArray(owner)) {
+          const o = owner;
+          if (typeof o.handle === "string" && o.handle !== "") {
+            handleText = typeof o.kind === "string" && o.kind !== "" ? `${o.kind}=${o.handle}` : o.handle;
+          }
+        } else if (typeof owner === "string" && owner !== "") {
+          handleText = owner;
+        }
+        if (handleText) {
+          lines.push(`♻️ \`${a}\` 上次执行者的复用句柄是 \`${handleText}\`（按当前工具支持的方式接续；不支持则固定同一角色并带上轮要点）。`);
+        }
+      }
     }
   } else {
     const failed = failedAgentsOnStep(item, workflow, rec.stepId);
@@ -44722,46 +44738,63 @@ async function setWorktreeExecute(params, ctx) {
 }
 async function statusExecute(params, ctx) {
   const agent = ctx.agent;
-  const state = await readStateByWorktree(ctx.worktree, params.change_id);
-  if (!state) {
-    if (ctx.orchestrator) {
-      const diskWts = await discoverDiskWorktrees(ctx.worktree);
-      if (diskWts.length > 0) {
-        const lines = ["# 编排进度", "", "**状态文件**: 未初始化", "", "## 磁盘 Worktree（可恢复进度）", ""];
-        lines.push("| 分支 | 路径 |");
-        lines.push("|------|------|");
-        for (const w of diskWts)
-          lines.push(`| ${w.branch} | \`${w.path}\` |`);
-        lines.push("");
-        lines.push("请用 question 工具询问用户确认恢复目标，然后调用 opx_orch_init(recovery=...)。");
-        return lines.join(`
+  const dispatchSessions = ctx.orchestrator === true && params.dispatch_sessions && params.dispatch_sessions.length > 0 ? params.dispatch_sessions : null;
+  const lockPath = dispatchSessions ? await getLockPath(ctx.worktree, params.change_id) : null;
+  if (lockPath)
+    await acquireLock(lockPath);
+  try {
+    const state = await readStateByWorktree(ctx.worktree, params.change_id);
+    if (!state) {
+      if (ctx.orchestrator) {
+        const diskWts = await discoverDiskWorktrees(ctx.worktree);
+        if (diskWts.length > 0) {
+          const lines = ["# 编排进度", "", "**状态文件**: 未初始化", "", "## 磁盘 Worktree（可恢复进度）", ""];
+          lines.push("| 分支 | 路径 |");
+          lines.push("|------|------|");
+          for (const w of diskWts)
+            lines.push(`| ${w.branch} | \`${w.path}\` |`);
+          lines.push("");
+          lines.push("请用 question 工具询问用户确认恢复目标，然后调用 opx_orch_init(recovery=...)。");
+          return lines.join(`
 `);
+        }
+      }
+      return "编排会话尚未初始化。请先调用 opx_orch_init。";
+    }
+    const item = state.workItems.find((w) => w.id === `task:${state.taskGroupId}`);
+    if (!item) {
+      return "编排会话未就绪：找不到活跃任务组的工作项，请重新调用 opx_orch_init。";
+    }
+    if (dispatchSessions) {
+      const existing = item.metadata["_dispatch_owners"];
+      const owners = existing && typeof existing === "object" && !Array.isArray(existing) ? { ...existing } : {};
+      for (const s of dispatchSessions)
+        owners[s.agent] = { kind: s.kind, handle: s.handle };
+      item.metadata["_dispatch_owners"] = owners;
+      await writeState(ctx.worktree, state);
+    }
+    const workflow = loadWorkflowFile(resolveWorkflowPath(state));
+    const rec = recommendForItem(item, workflow);
+    const tg = findTaskGroup(state, state.taskGroupId);
+    const mainPollution = ctx.orchestrator ? await detectMainRepoPollution(ctx.worktree) : null;
+    let toolChanges;
+    const changesEvidenceStep = rec.status === "recommend" && rec.agents.includes(agent) && (agentToReviewLayer(agent) === "tool" && rec.stepId === "verify_tool" || agent === "openspec-reviewer" && rec.stepId === "quality_review");
+    if (changesEvidenceStep) {
+      const wtPath = typeof item.metadata["worktree_path"] === "string" ? item.metadata["worktree_path"] : undefined;
+      if (wtPath) {
+        const checkpoint = typeof item.metadata["_tool_review_checkpoint"] === "string" ? item.metadata["_tool_review_checkpoint"] : undefined;
+        const baseRef = typeof item.metadata["base_ref"] === "string" ? item.metadata["base_ref"] : undefined;
+        const scopeFull = state.kind === "review" && state.reviewScope?.scopeType === "full";
+        toolChanges = await detectChanges(wtPath, { checkpoint, baseRef, scopeFull });
       }
     }
-    return "编排会话尚未初始化。请先调用 opx_orch_init。";
+    const exemptedHits = item.children.filter((c) => c.type === "issue" && c.metadata["exempted_hit"] !== undefined).length;
+    const exemptionItems = (await readExemptions(ctx.worktree)).items;
+    return renderWorkflowStatusView(item, workflow, rec, { agent, orchestrator: ctx.orchestrator, identityDeclared: ctx.identityDeclared }, { state, tg, mainPollution, toolChanges, exemptedHits, exemptionItems });
+  } finally {
+    if (lockPath)
+      releaseLock(lockPath);
   }
-  const item = state.workItems.find((w) => w.id === `task:${state.taskGroupId}`);
-  if (!item) {
-    return "编排会话未就绪：找不到活跃任务组的工作项，请重新调用 opx_orch_init。";
-  }
-  const workflow = loadWorkflowFile(resolveWorkflowPath(state));
-  const rec = recommendForItem(item, workflow);
-  const tg = findTaskGroup(state, state.taskGroupId);
-  const mainPollution = ctx.orchestrator ? await detectMainRepoPollution(ctx.worktree) : null;
-  let toolChanges;
-  const changesEvidenceStep = rec.status === "recommend" && rec.agents.includes(agent) && (agentToReviewLayer(agent) === "tool" && rec.stepId === "verify_tool" || agent === "openspec-reviewer" && rec.stepId === "quality_review");
-  if (changesEvidenceStep) {
-    const wtPath = typeof item.metadata["worktree_path"] === "string" ? item.metadata["worktree_path"] : undefined;
-    if (wtPath) {
-      const checkpoint = typeof item.metadata["_tool_review_checkpoint"] === "string" ? item.metadata["_tool_review_checkpoint"] : undefined;
-      const baseRef = typeof item.metadata["base_ref"] === "string" ? item.metadata["base_ref"] : undefined;
-      const scopeFull = state.kind === "review" && state.reviewScope?.scopeType === "full";
-      toolChanges = await detectChanges(wtPath, { checkpoint, baseRef, scopeFull });
-    }
-  }
-  const exemptedHits = item.children.filter((c) => c.type === "issue" && c.metadata["exempted_hit"] !== undefined).length;
-  const exemptionItems = (await readExemptions(ctx.worktree)).items;
-  return renderWorkflowStatusView(item, workflow, rec, { agent, orchestrator: ctx.orchestrator, identityDeclared: ctx.identityDeclared }, { state, tg, mainPollution, toolChanges, exemptedHits, exemptionItems });
 }
 async function sweepEmptyWorktreeParents(repoRoot, removedDir, changeId) {
   const repoRootAbs = path5.resolve(repoRoot);
@@ -46161,7 +46194,29 @@ var setWorktreeSchema = {
 var statusSchema = {
   type: "object",
   properties: {
-    change_id: { type: "string", minLength: 1, description: "change ID" }
+    change_id: { type: "string", minLength: 1, description: "change ID" },
+    dispatch_sessions: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          agent: { type: "string", minLength: 1, description: "角色标识" },
+          kind: {
+            type: "string",
+            minLength: 1,
+            description: "复用句柄种类，由当前 harness 决定（如 name / session_id / agentId / task_id）；自由字符串，不内置枚举以免绑死具体工具"
+          },
+          handle: {
+            type: "string",
+            minLength: 1,
+            description: "该角色本次执行者的复用句柄值，由编排者按当前 harness 传实际能用的值"
+          }
+        },
+        required: ["agent", "kind", "handle"],
+        additionalProperties: false
+      },
+      description: "编排视角在子代理回报后登记本任务组该角色的执行者复用句柄（种类+值，由编排者按当前 harness 决定）；不传则纯只读"
+    }
   },
   required: ["change_id"],
   additionalProperties: false
@@ -46294,7 +46349,7 @@ var OPX_TOOL_SPECS = [
   },
   {
     name: "opx_status",
-    description: "统一状态/上下文查询（只读为主）。按调用者角色路由：编排视角→统计+worktree；architect→架构裁决视图（待处理 blocker 与执行边界，仅 blocker 回退时呈现）；developer→worktree/boundary/task/issue；reviewer-tool→tool 层控件 issue；reviewer-task→task 验证状态；quality reviewer→自维度既有 issue。",
+    description: "统一状态/上下文查询（只读为主，编排视角可携带 dispatch_sessions 登记本任务组各角色的复用句柄）。按调用者角色路由：编排视角→统计+worktree+执行者接续提示；architect→架构裁决视图（待处理 blocker 与执行边界，仅 blocker 回退时呈现）；developer→worktree/boundary/task/issue；reviewer-tool→tool 层控件 issue；reviewer-task→task 验证状态；quality reviewer→自维度既有 issue。",
     schema: statusSchema
   },
   {
@@ -46319,7 +46374,7 @@ var AGENT_ARG = "_agent";
 var TOOL_EXECUTORS = {
   opx_orch_init: (args, ctx) => initExecute(args, ctx),
   opx_orch_set_worktree: (args, ctx) => setWorktreeExecute(args, ctx),
-  opx_status: (args, ctx) => statusExecute({ change_id: args.change_id }, ctx),
+  opx_status: (args, ctx) => statusExecute({ change_id: args.change_id, dispatch_sessions: args.dispatch_sessions }, ctx),
   opx_orch_complete_task_group: (args, ctx) => completeTaskGroupExecute(args, ctx),
   opx_orch_set_unattended: (args, ctx) => setUnattendedExecute(args, ctx),
   opx_agent_submit: (args, ctx) => agentSubmitExecute(args, ctx)
@@ -46355,7 +46410,7 @@ async function ensureDefaultUnattended(args, ctx) {
     }
   } catch {}
 }
-var PKG_VERSION = "1.13.0";
+var PKG_VERSION = "1.14.0";
 function buildMcpServer(worktree, opts = {}) {
   const mcp = new McpServer({ name: "openspec-agents", version: PKG_VERSION });
   for (const [name, spec] of Object.entries(TOOL_SPECS)) {
