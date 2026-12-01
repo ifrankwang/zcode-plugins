@@ -41466,7 +41466,10 @@ function loadMustDoCatalog(yamlText) {
     }
     catalog[id] = {
       description: expectString(value.description, `items.${id}.description`),
-      evidence: expectString(value.evidence, `items.${id}.evidence`)
+      evidence: expectString(value.evidence, `items.${id}.evidence`),
+      ...value.evidence_checks !== undefined ? {
+        evidence_checks: expectStringArray(value.evidence_checks, `items.${id}.evidence_checks`)
+      } : {}
     };
   }
   if (Object.keys(catalog).length === 0)
@@ -41949,26 +41952,72 @@ function uncoveredUnderNoChange(must, list) {
   }
   return must.filter((m) => NO_CHANGE_EXEMPTED_ITEMS.includes(m) && !covered.has(m));
 }
-function assertMustDoChecksFormat(checks4) {
+var PLACEHOLDER_EVIDENCE = new Set([
+  "无",
+  "略",
+  "已完成",
+  "done",
+  "ok",
+  "通过",
+  "同上",
+  "n/a",
+  "na",
+  "-",
+  "--",
+  "无证据",
+  "未知",
+  "todo",
+  "tbd"
+]);
+var MIN_EVIDENCE_LENGTH = 15;
+var ARTIFACT_CUE = {
+  command: /\b(bun|npm|pnpm|yarn|mvn|gradle|tsc|pytest|test|build|run|check|curl|docker|git)\b|\$\s|`[^`]+`/i,
+  file_path: /(?:^|\s)[\w.\-/]+\.(?:ts|tsx|js|jsx|java|md|yaml|yml|json|xml|py|sh|log|html|css)(?:\b|:)/i,
+  number: /\b\d+(?:\.\d+)*(?:%|\s*(?:个|条|项|次|用例| violations?| pass(?:ed)?| fail(?:ed)?))?\b/i,
+  result_summary: /\d|通过|失败|命中|违规|成功|pass|fail|violation|error|warning/i
+};
+function assertEvidenceBasics(stepTokenName, evidence) {
+  if (typeof evidence !== "string" || evidence.trim() === "") {
+    throw new Error(`必做项 "${stepTokenName}" 标记为已完成但未提供证据（evidence）。` + `completed=true 的申报必须附执行命令与结果摘要，未执行的项请置 completed=false 并附结构化 skip_reason。`);
+  }
+  const normalized = evidence.trim().toLowerCase();
+  if (PLACEHOLDER_EVIDENCE.has(normalized)) {
+    throw new Error(`必做项 "${stepTokenName}" 的 evidence 是占位串 "${evidence.trim()}"，不构成证据。` + `请按该必做项的 evidence 口径补全执行命令与结果摘要。`);
+  }
+  if (evidence.trim().length < MIN_EVIDENCE_LENGTH) {
+    throw new Error(`必做项 "${stepTokenName}" 的 evidence 过短（不足 ${MIN_EVIDENCE_LENGTH} 字），无法承载可核验的执行记录。` + `请按该必做项的 evidence 口径补全命令、文件路径与结果摘要。`);
+  }
+}
+function assertEvidenceArtifactCues(stepTokenName, evidence, checks4) {
+  if (!checks4 || checks4.length === 0)
+    return;
+  const patterns = checks4.map((k) => ARTIFACT_CUE[k]).filter((p) => p !== undefined);
+  if (patterns.length === 0)
+    return;
+  if (!patterns.some((p) => p.test(evidence))) {
+    throw new Error(`必做项 "${stepTokenName}" 的 evidence 未命中词表声明的可验证制品线索（${checks4.join("、")}）。` + `请按该必做项的 evidence 口径补上命令、文件路径或数字/结果摘要，不要用无法核验的措辞替代。`);
+  }
+}
+function assertMustDoChecksFormat(checks4, catalog) {
   for (const c of checks4) {
+    const token = stepToken(c.step);
     if (c.completed) {
-      if (typeof c.evidence !== "string" || c.evidence.trim() === "") {
-        throw new Error(`必做项 "${stepToken(c.step)}" 标记为已完成但未提供证据（evidence）。` + `completed=true 的申报必须附执行命令与结果摘要，未执行的项请置 completed=false 并附结构化 skip_reason。`);
-      }
+      assertEvidenceBasics(token, c.evidence);
+      assertEvidenceArtifactCues(token, c.evidence, catalog?.[token]?.evidence_checks);
       continue;
     }
     if (!c.skip_reason) {
-      throw new Error(`必做项 "${stepToken(c.step)}" 标记为未完成但未提供跳过原因（skip_reason）。`);
+      throw new Error(`必做项 "${token}" 标记为未完成但未提供跳过原因（skip_reason）。`);
     }
     const parsed = parseSkipReason(c.skip_reason);
     if (!parsed.ok) {
-      throw new Error(`必做项 "${stepToken(c.step)}" 的 skip_reason 格式不合法：${parsed.error}`);
+      throw new Error(`必做项 "${token}" 的 skip_reason 格式不合法：${parsed.error}`);
     }
   }
 }
-function assertMustDoCoverage(requiredItems, checks4) {
+function assertMustDoCoverage(requiredItems, checks4, catalog) {
   const list = checks4 ?? [];
-  assertMustDoChecksFormat(list);
+  assertMustDoChecksFormat(list, catalog);
   if (requiredItems.length === 0)
     return;
   if (hasNoChangeDeclaration(list)) {
@@ -45249,6 +45298,12 @@ function buildIssueChild(nc, sourceAgent) {
     child.metadata["rule_keys"] = nc.rule_keys;
   if (nc.root_cause_guess)
     child.metadata["root_cause_guess"] = nc.root_cause_guess;
+  if (nc.tool_eligible !== undefined)
+    child.metadata["tool_eligible"] = nc.tool_eligible;
+  if (nc.rule_draft)
+    child.metadata["rule_draft"] = nc.rule_draft;
+  if (nc.verify_command)
+    child.metadata["verify_command"] = nc.verify_command;
   return child;
 }
 function clearReviewVerificationTags(item) {
@@ -45351,9 +45406,9 @@ function handleImplementParams(item, params, mustDoContext) {
 completed_task_ids 仅申报已完成可供验证的任务；无法完成或人工执行的任务不得虚报，` + `应以 verdict=failed + blocker 上报（task_id 指向该任务），经用户确认后凭 blocker 留痕重新申报。`);
   }
   if (params.verdict === "passed" && mustDoContext) {
-    assertMustDoCoverage(mustDoContext.requiredItems, params.must_do_checks);
+    assertMustDoCoverage(mustDoContext.requiredItems, params.must_do_checks, MUST_DO_CATALOG);
   } else if (params.must_do_checks) {
-    assertMustDoCoverage([], params.must_do_checks);
+    assertMustDoCoverage([], params.must_do_checks, MUST_DO_CATALOG);
   }
   if (params.must_do_checks) {
     archiveMustDoChecks(item, "implement", params.must_do_checks);
@@ -45446,9 +45501,9 @@ function handleReviewParams(item, params, newChildren, stepId, opts) {
     archiveMustDoChecks(item, stepId, params.must_do_checks);
   }
   if (params.verdict === "passed" && !opts.skipMustDoGate) {
-    assertMustDoCoverage(resolveStepMustDo(opts.step, opts.session), params.must_do_checks);
+    assertMustDoCoverage(resolveStepMustDo(opts.step, opts.session), params.must_do_checks, MUST_DO_CATALOG);
   } else if (params.must_do_checks) {
-    assertMustDoCoverage([], params.must_do_checks);
+    assertMustDoCoverage([], params.must_do_checks, MUST_DO_CATALOG);
   }
   const isTaskVerifyStep = stepId === "verify_task" || stepId === "quality_review";
   if (params.verified_tasks?.length || params.failed_tasks?.length || params.verdict === "passed" && isTaskVerifyStep) {
@@ -45613,6 +45668,14 @@ async function agentSubmitExecute(params, ctx) {
         }
         if (nc.rule_keys.some((k) => !k || !k.trim())) {
           throw new Error(`new_children 中 issue "${nc.id}" 的 rule_keys 含空规则键，请填写有效规则键。`);
+        }
+      }
+      if (nc.tool_eligible === true) {
+        if (!nc.rule_draft || !nc.rule_draft.trim()) {
+          throw new Error(`new_children 中 issue "${nc.id}" 声明 tool_eligible=true，必须附非空 rule_draft（可工具化问题的规则草案）。`);
+        }
+        if (!nc.verify_command || !nc.verify_command.trim()) {
+          throw new Error(`new_children 中 issue "${nc.id}" 声明 tool_eligible=true，必须附非空 verify_command（验证该规则的机器检查命令）。`);
         }
       }
       if (sourceDim) {
@@ -46080,7 +46143,10 @@ var newChildIssueItem = {
       items: { type: "string", minLength: 1 },
       description: "一组规则键，用于表达「这一组规则」；单条规则用 rule，二者可同时给出"
     },
-    root_cause_guess: { type: "string", description: "根因猜测（仅特定维度需要）" }
+    root_cause_guess: { type: "string", description: "根因猜测（仅特定维度需要）" },
+    tool_eligible: { type: "boolean", description: "是否属于可工具化问题：为 true 时必须附 rule_draft 与 verify_command" },
+    rule_draft: { type: "string", description: "可工具化问题的规则草案（lint / 静态分析 / 架构检查规则）" },
+    verify_command: { type: "string", description: "验证该规则草案的机器检查命令" }
   },
   required: ["id", "title", "description"],
   additionalProperties: false
@@ -46410,7 +46476,7 @@ async function ensureDefaultUnattended(args, ctx) {
     }
   } catch {}
 }
-var PKG_VERSION = "1.14.0";
+var PKG_VERSION = "1.15.0";
 function buildMcpServer(worktree, opts = {}) {
   const mcp = new McpServer({ name: "openspec-agents", version: PKG_VERSION });
   for (const [name, spec] of Object.entries(TOOL_SPECS)) {
